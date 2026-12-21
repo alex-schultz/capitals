@@ -47,12 +47,45 @@ function seg(label, options, value, onChange) {
 }
 
 function control(label, node) {
-  return el('label', { class: 'control' }, el('span', {}, label), node);
+  return el(node.tagName === 'SELECT' ? 'label' : 'div', { class: 'control' }, el('span', {}, label), node);
+}
+
+function choice(label, options, value, onChange) {
+  return control(label, el('select', { onchange: e => onChange(e.target.value) },
+    options.map(([v, text]) => el('option', { value: v, selected: v === value }, text))));
 }
 
 /* ----------------------------------------------------------------- datasets */
 
 function memo(fn) { let v; return () => (v ??= fn()); }
+
+// The bundled atlas groups several overseas areas into mainland MultiPolygons.
+// Split out their polygon indices for Explore without editing the source atlas.
+function worldFeatures() {
+  const features = topojson.feature(window.WORLD_TOPO, window.WORLD_TOPO.objects.countries).features;
+  const parts = {
+    '250': { '175': [3], '638': [4], '474': [5], '312': [6, 7, 8], '254': [9] },
+    '528': { Bonaire: [9], 'Sint Eustatius': [10], Saba: [11] },
+    '554': { '772': [11, 12] },
+    '578': { 'Jan Mayen': [22], Svalbard: [23, 24, 25, 26, 27, 28, 29, 30, 31] },
+    'Indian Ocean Ter.': { '162': [0], '166': [1, 2] },
+  };
+  return features.flatMap(f => {
+    const name = f.properties.name;
+    if (name === 'Ashmore and Cartier Is.') return { ...f, id: name };
+    const groups = parts[f.id ?? name];
+    if (!groups) return f;
+    const polygons = f.geometry.coordinates;
+    const used = new Set(Object.values(groups).flat());
+    const remaining = polygons.filter((_, i) => !used.has(i));
+    const areas = Object.entries(groups).map(([id, indices]) => ({
+      type: 'Feature', id, properties: { name: DATASETS.world.lookup(id).name },
+      geometry: { type: 'MultiPolygon', coordinates: indices.map(i => polygons[i]) },
+    }));
+    if (remaining.length) areas.push({ ...f, geometry: { type: 'MultiPolygon', coordinates: remaining } });
+    return areas;
+  });
+}
 
 const DATASETS = {
   world: {
@@ -63,7 +96,7 @@ const DATASETS = {
     regions: ['Africa', 'Asia', 'Europe', 'North America', 'South America', 'Oceania'],
     size: [960, 500], maxZoom: 80, quizZoom: 10, sphere: true,
     key: f => f.id ?? f.properties.name,
-    features: memo(() => topojson.feature(window.WORLD_TOPO, window.WORLD_TOPO.objects.countries).features),
+    features: memo(worldFeatures),
     projection: () => d3.geoNaturalEarth1().fitExtent([[6, 6], [954, 494]], { type: 'Sphere' }),
   },
   us: {
@@ -106,13 +139,8 @@ class GeoMap {
     this.projection = ds.projection();
     this.path = d3.geoPath(this.projection);
     const features = ds.features();
-    // Some dependencies share their parent's id in the source data; keep the largest shape.
-    this.byKey = new Map();
-    const areas = new Map();
-    for (const f of features) {
-      const key = ds.key(f), area = this.path.area(f);
-      if (!(areas.get(key) >= area)) { areas.set(key, area); this.byKey.set(key, f); }
-    }
+    this.byKey = new Map(features.map(f => [ds.key(f), f]));
+    this.explore = !!onClick;
 
     this.svg = d3.select(container).append('svg')
       .attr('class', 'map' + (onClick ? ' clickable' : ''))
@@ -127,13 +155,15 @@ class GeoMap {
 
     this.outline = this.root.append('path').attr('class', 'outline');
 
-    // Countries too small to see (or missing from the map) get a ring at their capital.
+    // Uninhabited areas have no capital. Use the shape itself for the tap target.
     const micro = [];
-    for (const item of ds.items) {
+    const items = onClick && ds.extras ? ds.items.concat(ds.extras) : ds.items;
+    for (const item of items) {
       const f = this.byKey.get(item.id);
-      const area = f ? areas.get(item.id) : 0;
-      const p = this.projection([item.lon, item.lat]);
-      if (area < 12 && p) micro.push({ item, area, x: p[0], y: p[1] });
+      const area = f ? this.path.area(f) : 0;
+      if (area >= 12) continue;
+      const p = item.lat == null ? this.path.centroid(this.mainPart(f)) : this.projection([item.lon, item.lat]);
+      if (p) micro.push({ item, area, x: p[0], y: p[1] });
     }
     this.microIds = new Set(micro.map(m => m.item.id));
     this.micro = this.root.append('g').selectAll('g').data(micro).join('g')
@@ -152,23 +182,44 @@ class GeoMap {
         this.rescale();
       });
     this.svg.call(this.zoom).on('dblclick.zoom', null);
+    this.resize = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect;
+      if (!width || !height) return;
+      this.unit = Math.max(1, W / width, H / height);
+      this.rescale();
+    });
+    this.resize.observe(this.svg.node());
     this.rescale();
   }
 
-  /** Keep rings and pins a constant on-screen size while zooming. */
+  dispose() {
+    this.resize.disconnect();
+    this.svg.interrupt();
+  }
+
+  /** Keep pins legible on phones, with smaller rings when zoomed out to avoid overlap. */
   rescale() {
-    const k = this.k;
+    const k = this.k, unit = this.unit ?? 1;
+    const ring = Math.min(unit, 1.4 + (k - 1) / 4);
     this.micro
-      .attr('transform', d => `translate(${d.x},${d.y}) scale(${1 / k})`)
-      .attr('display', d => (d.area * k * k > 250 ? 'none' : null));
-    this.pinLayer.selectAll('g').attr('transform', d => `translate(${d.x},${d.y}) scale(${1 / k})`);
+      .attr('transform', d => `translate(${d.x},${d.y}) scale(${ring / k})`)
+      .attr('display', d => (d.area * k * k > 250 * unit * unit ? 'none' : null));
+    this.pinLayer.selectAll('g').attr('transform', d => `translate(${d.x},${d.y}) scale(${unit / k})`);
   }
 
   highlight(key) {
     const f = key == null ? null : this.byKey.get(key);
-    this.land.classed('sel', d => d === f);
+    const related = new Set();
+    if (key && this.explore && this.ds.extras) {
+      const country = this.ds.lookup(key)?.relatedId;
+      if (country) related.add(country);
+      for (const area of this.ds.extras) {
+        if (area.relatedId === key) related.add(area.id);
+      }
+    }
+    this.land.classed('sel', d => d === f).classed('related', d => related.has(this.ds.key(d)));
     this.outline.attr('d', f ? this.path(f) : null);
-    this.micro.classed('sel', d => d.item.id === key);
+    this.micro.classed('sel', d => d.item.id === key).classed('related', d => related.has(d.item.id));
   }
 
   /** Drop a pin on an item's capital, optionally labelled. */
@@ -178,7 +229,7 @@ class GeoMap {
     g.selectAll('*').remove();
     g.append('circle').attr('class', 'halo').attr('r', 11);
     g.append('circle').attr('class', 'dot').attr('r', 5);
-    if (label) g.append('text').attr('x', 10).attr('y', -9).text(label);
+    if (label) g.append('text').attr('text-anchor', 'middle').attr('y', -14).text(label);
     this.rescale();
   }
 
@@ -199,7 +250,10 @@ class GeoMap {
     const { W, H } = this;
     const f = this.byKey.get(item.id);
     let cx, cy, k = maxK;
-    if (f && this.path.area(f) > 0) {
+    if (item.territory && item.capital && this.microIds.has(item.id)) {
+      // For scattered island groups the largest island may be far from the local centre.
+      [cx, cy] = this.projection([item.lon, item.lat]);
+    } else if (f && this.path.area(f) > 0) {
       const [[x0, y0], [x1, y1]] = this.path.bounds(this.mainPart(f));
       cx = (x0 + x1) / 2; cy = (y0 + y1) / 2;
       k = Math.max(1, Math.min(maxK, 0.3 / Math.max((x1 - x0) / W, (y1 - y0) / H)));
@@ -227,8 +281,28 @@ function mapWrap(ds, opts) {
   return { wrap, map };
 }
 
-function field(kind, value) {
-  return el('div', { class: 'field' }, el('div', { class: 'kind' }, kind), el('div', { class: 'val' }, value));
+function continent(item) {
+  return item.continent && el('div', { class: 'continent' }, item.continent);
+}
+
+function field(kind, value, detail) {
+  return el('div', { class: 'field' }, el('div', { class: 'kind' }, kind), el('div', { class: 'val' }, value), detail);
+}
+
+function navigation(go, action) {
+  const bar = el('i');
+  const count = el('span', { class: 'count' });
+  const prev = el('button', { class: 'btn', type: 'button', onclick: () => go(-1) }, '← Prev');
+  const next = el('button', { class: 'btn', type: 'button', onclick: () => go(1) }, 'Next →');
+  const node = el('div', { class: 'navigation' },
+    el('div', { class: 'status' }, el('div', { class: 'progress' }, bar), count),
+    el('div', { class: 'actions' }, prev, action, next));
+  return { node, update(i, length) {
+    count.textContent = `${i + 1} / ${length}`;
+    bar.style.width = `${((i + 1) / length) * 100}%`;
+    prev.disabled = i === 0;
+    next.disabled = i === length - 1;
+  } };
 }
 
 /* --------------------------------------------------------------- flashcards */
@@ -240,10 +314,33 @@ function cardsView(ds, root) {
   const back = el('div', { class: 'face back' });
   const card = el('button', { class: 'card', type: 'button', 'aria-label': 'Flip card', onclick: flip },
     el('div', { class: 'card-inner' }, front, back));
-  const bar = el('i');
-  const count = el('span', { class: 'count' });
-  const prevBtn = el('button', { class: 'btn', type: 'button', onclick: () => go(-1) }, '← Prev');
-  const nextBtn = el('button', { class: 'btn', type: 'button', onclick: () => go(1) }, 'Next →');
+  const nav = navigation(go, el('button', { class: 'btn primary', type: 'button', onclick: flip }, 'Flip'));
+  const auto = el('input', { type: 'checkbox', onchange: schedule });
+  const delay = el('input', { type: 'number', min: 1, max: 60, value: 3, required: true,
+    inputmode: 'numeric', 'aria-label': 'Seconds before advancing', 'aria-describedby': 'delay-help', oninput: schedule });
+  const help = el('p', { class: 'delay-help', id: 'delay-help', hidden: true }, 'Choose a whole number from 1 to 60 seconds.');
+  let timer;
+  try {
+    auto.checked = localStorage.getItem('capitals.auto') === 'true';
+    delay.value = localStorage.getItem('capitals.delay') || '3';
+    if (!delay.validity.valid) delay.value = '3';
+  } catch { /* Storage may be blocked for local files. */ }
+
+  function schedule() {
+    clearTimeout(timer);
+    help.hidden = delay.validity.valid;
+    if (auto.checked && delay.validity.valid && s.flipped && s.i < s.deck.length - 1) {
+      timer = setTimeout(() => go(1), delay.valueAsNumber * 1000);
+    }
+  }
+  function saveSettings() {
+    try {
+      localStorage.setItem('capitals.auto', auto.checked);
+      if (delay.validity.valid) localStorage.setItem('capitals.delay', delay.value);
+    } catch { /* The controls still work for this session. */ }
+  }
+  auto.addEventListener('change', saveSettings);
+  delay.addEventListener('change', saveSettings);
 
   function build() {
     const items = itemsIn(ds, s.region);
@@ -256,38 +353,40 @@ function cardsView(ds, root) {
     show();
   }
 
-  function fill(face, kind, big, sub, note, hint) {
-    put(face, 
-      el('div', { class: 'kind' }, kind),
-      el('div', { class: 'big' }, big),
-      sub && el('div', { class: 'sub' }, sub),
-      note && el('div', { class: 'note' }, note),
-      hint && el('div', { class: 'hint' }, hint),
+  function fill(face, item, countryFirst) {
+    const question = face === front;
+    put(face,
+      el('div', { class: 'kind' }, countryFirst ? ds.Item : 'Capital'),
+      el('div', { class: 'big' }, countryFirst ? item.name : item.capital),
+      countryFirst && continent(item),
+      el('div', { class: 'sub' }, question
+        ? (countryFirst ? 'What is the capital?' : `Which ${ds.item}?`)
+        : (countryFirst ? `Capital: ${item.capital}` : item.name)),
+      !question && !countryFirst && continent(item),
+      !question && item.note && el('div', { class: 'note' }, item.note),
+      question && el('div', { class: 'hint' }, 'Tap or click to flip'),
     );
   }
 
   function show() {
     // Snap back to the front without animating, so the next answer never flashes by.
     s.flipped = false;
+    clearTimeout(timer);
     card.classList.add('no-anim');
     card.classList.remove('flipped');
     const { item, face } = s.deck[s.i];
-    if (face === 'name') {
-      fill(front, ds.Item, item.name, 'What is the capital?', null, 'Click or press Space to flip');
-      fill(back, 'Capital', item.capital, item.name, item.note);
-    } else {
-      fill(front, 'Capital', item.capital, `Which ${ds.item}?`, null, 'Click or press Space to flip');
-      fill(back, ds.Item, item.name, `Capital: ${item.capital}`, item.note);
-    }
+    fill(front, item, face === 'name');
+    fill(back, item, face !== 'name');
     void card.offsetWidth;
     card.classList.remove('no-anim');
-    count.textContent = `${s.i + 1} / ${s.deck.length}`;
-    bar.style.width = `${((s.i + 1) / s.deck.length) * 100}%`;
-    prevBtn.disabled = s.i === 0;
-    nextBtn.disabled = s.i === s.deck.length - 1;
+    nav.update(s.i, s.deck.length);
   }
 
-  function flip() { s.flipped = !s.flipped; card.classList.toggle('flipped', s.flipped); }
+  function flip() {
+    s.flipped = !s.flipped;
+    card.classList.toggle('flipped', s.flipped);
+    schedule();
+  }
   function go(d) {
     const n = s.i + d;
     if (n < 0 || n >= s.deck.length) return;
@@ -296,22 +395,24 @@ function cardsView(ds, root) {
 
   root.append(el('div', { class: 'cards' },
     el('div', { class: 'controls' },
-      control(ds.regionLabel, seg(ds.regionLabel, regionOptions(ds), s.region, v => { s.region = v; build(); })),
-      control('Show first', seg('Show first', [['name', ds.Item], ['capital', 'Capital'], ['random', 'Random']], s.front, v => { s.front = v; build(); })),
-      control('Order', seg('Order', [['shuffled', 'Shuffled'], ['az', 'A–Z']], s.order, v => { s.order = v; build(); })),
+      choice(ds.regionLabel, regionOptions(ds), s.region, v => { s.region = v; build(); }),
+      choice('Show first', [['name', ds.Item], ['capital', 'Capital'], ['random', 'Random']], s.front, v => { s.front = v; build(); }),
+      choice('Order', [['shuffled', 'Shuffle'], ['az', 'A–Z']], s.order, v => { s.order = v; build(); }),
     ),
     card,
-    el('div', { class: 'progress' }, bar),
-    el('div', { class: 'row' },
-      prevBtn, count, nextBtn,
-      el('button', { class: 'btn primary', type: 'button', onclick: flip }, 'Flip'),
+    nav.node,
+    el('div', { class: 'settings' },
+      el('label', { class: 'check' }, auto, 'Auto-advance'),
+      el('label', { class: 'seconds' }, delay, 'sec'),
       el('button', { class: 'btn', type: 'button', onclick: build }, 'Restart'),
     ),
+    help,
     el('div', { class: 'keys' }, el('kbd', {}, '←'), ' ', el('kbd', {}, '→'), ' move  ·  ', el('kbd', {}, 'Space'), ' flip'),
   ));
   build();
 
-  return { ArrowLeft: () => go(-1), ArrowRight: () => go(1), ' ': flip, ArrowUp: flip, ArrowDown: flip };
+  return { ArrowLeft: () => go(-1), ArrowRight: () => go(1), ' ': flip, ArrowUp: flip, ArrowDown: flip,
+    dispose: () => clearTimeout(timer) };
 }
 
 /* ----------------------------------------------------------------- map quiz */
@@ -320,12 +421,10 @@ function quizView(ds, root) {
   const s = { region: 'all', show: 'country', deck: [], i: 0, revealed: false };
   const { wrap, map } = mapWrap(ds);
 
-  const count = el('div', { class: 'count' });
   const prompt = el('div', { class: 'prompt' });
   const answer = el('div', { class: 'answer' });
   const revealBtn = el('button', { class: 'btn primary', type: 'button', onclick: toggle });
-  const prevBtn = el('button', { class: 'btn', type: 'button', onclick: () => go(-1) }, '← Prev');
-  const nextBtn = el('button', { class: 'btn', type: 'button', onclick: () => go(1) }, 'Next →');
+  const nav = navigation(go, revealBtn);
 
   const PROMPTS = {
     country: `Which ${ds.item} is highlighted, and what is its capital?`,
@@ -346,20 +445,18 @@ function quizView(ds, root) {
     map.pin(s.revealed || s.show !== 'country' ? item : null, s.revealed ? item.capital : null);
     if (move) map.focus(item);
 
-    count.textContent = `${s.i + 1} / ${s.deck.length}`;
+    nav.update(s.i, s.deck.length);
     prompt.textContent = PROMPTS[s.show];
     if (s.revealed) {
-      put(answer, 
-        field(ds.Item, item.name), field('Capital', item.capital),
+      put(answer,
+        field(ds.Item, item.name, continent(item)), field('Capital', item.capital),
         item.note && el('div', { class: 'note' }, item.note));
     } else {
       const tiny = map.microIds.has(item.id) && s.show !== 'capital';
       put(answer, el('div', { class: 'placeholder' },
-        tiny ? 'Small one: look for the highlighted ring. Say it out loud, then reveal.' : 'Say it out loud, then reveal.'));
+        tiny ? 'Look for the highlighted ring.' : 'Say it out loud, then reveal.'));
     }
     revealBtn.textContent = s.revealed ? 'Hide' : 'Reveal';
-    prevBtn.disabled = s.i === 0;
-    nextBtn.disabled = s.i === s.deck.length - 1;
   }
 
   function toggle() { s.revealed = !s.revealed; show(false); }
@@ -371,26 +468,25 @@ function quizView(ds, root) {
 
   root.append(
     el('div', { class: 'controls' },
-      control(ds.regionLabel, seg(ds.regionLabel, regionOptions(ds), s.region, v => { s.region = v; build(); })),
-      control('Show on map', seg('Show on map',
-        [['country', `Highlighted ${ds.item}`], ['capital', 'Pinned capital'], ['both', 'Both']],
-        s.show, v => { s.show = v; show(false); })),
+      choice(ds.regionLabel, regionOptions(ds), s.region, v => { s.region = v; build(); }),
+      choice('Show on map',
+        [['country', ds.Item], ['capital', 'Capital'], ['both', 'Both']],
+        s.show, v => { s.show = v; show(false); }),
     ),
     el('div', { class: 'maplayout' },
       wrap,
-      el('aside', { class: 'panel' },
-        count, prompt, answer,
-        el('div', { class: 'row' }, revealBtn, prevBtn, nextBtn),
+      el('aside', { class: 'panel quiz' },
+        nav.node, prompt, answer,
         el('div', { class: 'row' },
           el('button', { class: 'btn', type: 'button', onclick: () => map.focus(s.deck[s.i]) }, 'Re-centre'),
           el('button', { class: 'btn', type: 'button', onclick: build }, 'Reshuffle')),
-        el('div', { class: 'muted' }, el('kbd', {}, '←'), ' ', el('kbd', {}, '→'), ' move  ·  ', el('kbd', {}, 'Space'), ' reveal'),
+        el('div', { class: 'keys' }, el('kbd', {}, '←'), ' ', el('kbd', {}, '→'), ' move  ·  ', el('kbd', {}, 'Space'), ' reveal'),
       ),
     ),
   );
   build();
 
-  return { ArrowLeft: () => go(-1), ArrowRight: () => go(1), ' ': toggle };
+  return { ArrowLeft: () => go(-1), ArrowRight: () => go(1), ' ': toggle, dispose: () => map.dispose() };
 }
 
 /* ------------------------------------------------------------------ explore */
@@ -401,19 +497,44 @@ function exploreView(ds, root) {
   const panel = el('aside', { class: 'panel' });
   const { wrap, map } = mapWrap(ds, { onClick: select });
 
-  let showSeg;
+  const picker = ds.extras && el('select', { 'aria-label': 'Find a territory or area',
+    onchange: e => { if (e.target.value) visit(e.target.value); e.target.value = ''; } },
+    el('option', { value: '' }, 'Find a territory or area…'),
+    ds.extras.slice().sort((a, b) => a.name.localeCompare(b.name))
+      .map(item => el('option', { value: item.id }, item.name)));
+
   function makeSeg() {
-    showSeg = seg('Display',
-      [['country', ds.Item], ['capital', 'Capital'], ['both', 'Both'], ['none', 'Hide']],
+    return seg('Display',
+      [['country', ds.lookup(s.key)?.territory ? 'Area' : ds.Item], ['capital', 'Capital'], ['both', 'Both'], ['none', 'Hide']],
       s.show, v => { s.show = v; render(); });
-    return showSeg;
   }
 
-  function select(key) {
+  function visit(key) {
+    select(key, 'both');
+    map.focus(ds.lookup(key), ds.maxZoom / 2);
+    wrap.scrollIntoView({ block: 'nearest' });
+  }
+
+  function select(key, show) {
     s.key = key;
-    if (!s.sticky) s.show = 'none';
+    s.show = show ?? (s.sticky ? s.show : 'none');
     map.highlight(key);
     draw();
+  }
+
+  function links(item, showCap) {
+    if (!ds.extras) return;
+    const country = ds.lookup(item.relatedId);
+    const link = area => el('button', { type: 'button', class: 'link', onclick: () => visit(area.id) }, area.name);
+    if (country) {
+      return el('div', { class: 'related-info' },
+        el('div', {}, el('div', { class: 'related-label' }, 'Linked country'), link(country), continent(country)),
+        showCap && el('div', {}, el('div', { class: 'related-label' }, 'National capital'),
+          el('div', { class: 'national' }, country.capital)));
+    }
+    const areas = ds.extras.filter(area => area.relatedId === item.id);
+    if (areas.length) return el('details', { class: 'related-info' },
+      el('summary', { class: 'related-label' }, `Linked areas (${areas.length})`), areas.map(link));
   }
 
   function render() {
@@ -433,27 +554,29 @@ function exploreView(ds, root) {
         el('div', { class: 'note' }, 'No capital is listed for this area.'));
       return;
     }
+    body.classList.toggle('paired', showName && showCap);
+    // Status notes can mention both the area and its capital.
     put(body,
-      showName && field(item.territory ? 'Territory' : ds.Item, item.name),
-      showCap && field('Capital', item.capital ?? 'None'),
-      (s.show === 'both' || (showCap && !item.capital)) && item.note && el('div', { class: 'note' }, item.note));
+      showName && field(item.territory ? 'Area' : ds.Item, item.name, continent(item)),
+      showCap && field(item.capitalLabel ?? 'Capital', item.capital ?? 'No separate capital'),
+      s.show === 'both' && item.note && el('div', { class: 'note' }, item.note),
+      showName && links(item, showCap));
   }
 
   function draw() {
     if (s.key == null) {
-      put(panel, 
-        el('div', { class: 'prompt' }, `Click any ${ds.item}`),
-        el('div', { class: 'muted' }, `Its border will be highlighted, then you choose whether to show the ${ds.item}, the capital, or both. Scroll or pinch to zoom, drag to pan.`));
+      put(panel, picker,
+        el('div', { class: 'prompt' }, ds.extras ? 'Select a country or territory' : 'Select a state'),
+        el('div', { class: 'muted' }, 'Tap a shape or ring, then choose what to reveal. Pinch or scroll to zoom and drag to pan.'));
       return;
     }
     const sticky = el('input', { type: 'checkbox', checked: s.sticky, onchange: e => { s.sticky = e.target.checked; } });
-    put(panel, 
-      el('div', { class: 'prompt' }, `Selected ${ds.item}`),
+    put(panel, picker,
       control('Display', makeSeg()),
       body,
-      el('label', { class: 'check' }, sticky, 'Keep this choice for the next click'),
+      el('label', { class: 'check' }, sticky, 'Keep this display for the next selection'),
       el('div', { class: 'row' },
-        el('button', { class: 'btn', type: 'button', onclick: () => { const it = ds.lookup(s.key); if (it) map.focus(it); } }, 'Zoom to it'),
+        el('button', { class: 'btn', type: 'button', onclick: () => { const it = ds.lookup(s.key); if (it) map.focus(it, ds.maxZoom / 2); } }, 'Zoom to it'),
         el('button', { class: 'btn', type: 'button', onclick: () => { s.key = null; map.highlight(null); map.pin(null); draw(); } }, 'Clear')),
     );
     render();
@@ -463,7 +586,8 @@ function exploreView(ds, root) {
   draw();
 
   const pick = v => () => { if (s.key != null) { s.show = v; draw(); } };
-  return { '1': pick('country'), '2': pick('capital'), '3': pick('both'), '0': pick('none') };
+  return { '1': pick('country'), '2': pick('capital'), '3': pick('both'), '0': pick('none'),
+    dispose: () => map.dispose() };
 }
 
 /* --------------------------------------------------------------------- shell */
@@ -478,6 +602,7 @@ if (DATASETS[hashDataset]) app.dataset = hashDataset;
 if (VIEWS[hashMode]) app.mode = hashMode;
 
 function mount() {
+  app.keys.dispose?.();
   history.replaceState(null, '', `#${app.dataset}/${app.mode}`);
   view.replaceChildren();
   app.keys = VIEWS[app.mode](DATASETS[app.dataset], view) ?? {};
@@ -489,7 +614,7 @@ document.getElementById('mode').append(
   seg('Study mode', [['cards', 'Flash cards'], ['quiz', 'Map quiz'], ['explore', 'Explore map']], app.mode, v => { app.mode = v; mount(); }));
 
 document.addEventListener('keydown', e => {
-  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.metaKey || e.ctrlKey || e.altKey || e.target.matches?.('input, select')) return;
   const fn = app.keys[e.key];
   if (!fn) return;
   e.preventDefault();          // also stops Space from re-clicking a focused button

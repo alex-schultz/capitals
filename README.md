@@ -7,15 +7,21 @@ libraries and data are all in this folder.
 
 ## Modes
 
-Pick **World** or **United States** at the top left, then a mode at the top right.
+Pick **World** or **United States** in the header, then choose a study mode.
 
-- **Flash cards**: filter by continent (or US region), choose which side shows first
-  (country, capital, or random per card), shuffled or A–Z. Click the card or press `Space` to flip,
-  `←` / `→` to move.
-- **Map quiz**: the map zooms to a random country with its shape highlighted, its capital pinned,
-  or both. Say the answer, then press `Space` to reveal. `←` / `→` to move.
-- **Explore map**: scroll to zoom, drag to pan. Click a country to outline it, then choose whether
-  to display the country, the capital, or both (`1` / `2` / `3`, `0` to hide).
+- **Flash cards** — Filter by continent or US region, choose which side shows first, and
+  study in shuffled or alphabetical order. Tap the card or press `Space` to flip. Use
+  `←` / `→` to move. **Auto-advance** waits 1–60 seconds after you reveal an answer,
+  then shows the next question. Flip back to cancel. The timer stops on the last card.
+  The browser remembers the toggle and delay when local storage is available.
+- **Map quiz** — The map zooms to a country or state with its shape highlighted,
+  its capital pinned, or both. Tap **Reveal** or press `Space` to see the answer.
+  Use **Prev** and **Next** or `←` / `→` to move.
+- **Explore map** — Pinch or scroll to zoom and drag to pan. Select a shape or ring,
+  then show its name, capital, or both (`1` / `2` / `3`, `0` to hide). On the world map,
+  **Find a territory or area** jumps to a place and shows its details. Orange marks
+  the selection and teal marks linked places. Reset the zoom to see distant links
+  together. Select a linked country or expand **Linked areas** to explore further.
 
 Countries too small to see at world scale get a small ring at their capital, which is also clickable.
 
@@ -24,6 +30,18 @@ Countries too small to see at world scale get a small ring at their capital, whi
 - `data/countries.js`: 197 countries (193 UN members plus Vatican City, Palestine, Kosovo and
   Taiwan). Edit this file to change a name, capital or continent.
 - `data/us-states.js`: 50 states, grouped by Census region.
+- `data/territories.js` covers 57 Explore-only areas. Notes distinguish administration,
+  free association and disputed status. Some places have an administrative centre or
+  no separate capital. When updating the world atlas, check the polygon indices in
+  `worldFeatures()` in `js/app.js` for areas grouped with larger countries.
 - `data/world-topo.js`, `data/us-topo.js`: map shapes from world-atlas (Natural Earth 1:50m) and
   us-atlas.
 - `vendor/`: d3 v7 and topojson-client.
+
+The linked areas include several types of relationships. For example, the
+[Dutch government](https://www.government.nl/themes/justice-security-and-defence/security-strategy-for-the-kingdom-of-the-netherlands/question-and-answer/what-are-the-different-parts-of-the-kingdom-of-the-netherlands)
+distinguishes the Caribbean countries in the kingdom from the islands that form
+part of the Netherlands. New Zealand describes [Tokelau](https://www.mfat.govt.nz/en/countries-and-regions/australia-and-pacific/tokelau)
+as a territory with its own political institutions. Australia lists
+[Ashmore and Cartier Islands](https://www.infrastructure.gov.au/territories-regions/territories/ashmore-and-cartier-islands)
+as a separate territory.
