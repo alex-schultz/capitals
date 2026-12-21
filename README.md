@@ -25,6 +25,25 @@ Pick **World** or **United States** in the header, then choose a study mode.
 
 Countries too small to see at world scale get a small ring at their capital, which is also clickable.
 
+## Known cards
+
+In Flash cards or Map quiz, tap **Mark known** or press `K`. Tap **✓ Known · Undo**
+or press `K` again to mark the same card unknown. A country or state has one mark
+across both modes, both card directions and all region filters.
+
+- Choose **Unknown** to skip known cards, **Known** to review them, or **All** for the
+  whole selection. The counts reflect the selected continent or US region.
+- Marks update the counts immediately. The current round stays in place so you can
+  undo a mark. Tap **Reshuffle** (**Restart** in A–Z order) or press `R` to rebuild
+  the round. Changing the card filter or region also starts a new round.
+- Open **Progress** for overall and regional counts. **Reset all marks** asks for
+  confirmation and clears every region in the current dataset. World and United
+  States have separate progress.
+
+The browser saves marks and the All/Unknown/Known filter in local storage on this
+device. Refreshing starts a new round. If storage is blocked, the app keeps marks
+until you refresh or close the page.
+
 ## Data
 
 - `data/countries.js`: 197 countries (193 UN members plus Vatican City, Palestine, Kosovo and

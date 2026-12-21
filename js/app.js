@@ -117,10 +117,11 @@ const DATASETS = {
     },
   },
 };
-for (const ds of Object.values(DATASETS)) {
+for (const [key, ds] of Object.entries(DATASETS)) {
   ds.byId = new Map(ds.items.map(i => [i.id, i]));
   const extras = new Map((ds.extras ?? []).map(i => [i.id, i]));
   ds.lookup = key => ds.byId.get(key) ?? extras.get(key);
+  ds.progress = loadProgress(`capitals.progress.${key}`, ds.byId);
 }
 
 function regionOptions(ds) {
@@ -128,6 +129,27 @@ function regionOptions(ds) {
 }
 function itemsIn(ds, region) {
   return region === 'all' ? ds.items : ds.items.filter(i => i.region === region);
+}
+
+// One mark per country or state, independent of region, study mode and card side.
+function loadProgress(key, items) {
+  const progress = {
+    known: new Set(), filter: 'all', saved: true,
+    save() {
+      try {
+        localStorage.setItem(key, JSON.stringify({ known: [...this.known], filter: this.filter }));
+        this.saved = true;
+      } catch { this.saved = false; }
+    },
+  };
+  try {
+    const data = JSON.parse(localStorage.getItem(key));
+    if (Array.isArray(data?.known)) {
+      progress.known = new Set(data.known.filter(id => items.has(id)));
+    }
+    if (['unknown', 'known'].includes(data?.filter)) progress.filter = data.filter;
+  } catch { progress.saved = false; }
+  return progress;
 }
 
 /* ---------------------------------------------------------------------- map */
@@ -292,29 +314,129 @@ function field(kind, value, detail) {
 function navigation(go, action) {
   const bar = el('i');
   const count = el('span', { class: 'count' });
+  const hint = el('span', { class: 'round-hint', role: 'status' });
   const prev = el('button', { class: 'btn', type: 'button', onclick: () => go(-1) }, '← Prev');
   const next = el('button', { class: 'btn', type: 'button', onclick: () => go(1) }, 'Next →');
   const node = el('div', { class: 'navigation' },
-    el('div', { class: 'status' }, el('div', { class: 'progress' }, bar), count),
+    el('div', { class: 'status' }, el('div', { class: 'progress' }, bar), hint, count),
     el('div', { class: 'actions' }, prev, action, next));
-  return { node, update(i, length) {
-    count.textContent = `${i + 1} / ${length}`;
-    bar.style.width = `${((i + 1) / length) * 100}%`;
+  return { node, hint, update(i, length) {
+    count.textContent = length ? `${i + 1} / ${length}` : '0 / 0';
+    bar.style.width = length ? `${((i + 1) / length) * 100}%` : '0%';
     prev.disabled = i === 0;
-    next.disabled = i === length - 1;
+    next.disabled = i + 1 >= length;
+    action.disabled = !length;
   } };
+}
+
+/* --------------------------------------------------------------- progress */
+
+function studyTools(ds, state, build, nav) {
+  const progress = ds.progress;
+  const { known } = progress;
+  const totals = { all: el('span'), unknown: el('span'), known: el('span') };
+  const filters = seg('Cards', [
+    ['all', ['All ', totals.all]],
+    ['unknown', ['Unknown ', totals.unknown]],
+    ['known', ['Known ', totals.known]],
+  ], progress.filter, value => {
+    progress.filter = value;
+    progress.save();
+    build();
+  });
+  filters.classList.add('filters');
+  const mark = el('button', { type: 'button', class: 'btn', onclick: toggle });
+  const warning = el('p', { class: 'storage-warning', role: 'status' },
+    'Browser storage is unavailable. Progress will be lost on refresh.');
+  const table = el('table');
+  const resetButton = el('button', { type: 'button', class: 'btn', onclick: reset }, 'Reset all marks');
+  const dialog = el('dialog', { class: 'progress-dialog', 'aria-label': `${ds.label} progress` },
+    el('h2', {}, `${ds.label} progress`), table,
+    el('div', { class: 'study-actions' },
+      resetButton,
+      el('button', { type: 'button', class: 'btn primary', autofocus: true, onclick: () => dialog.close() }, 'Done')));
+  const controls = el('div', { class: 'study-tools' },
+    el('div', { class: 'study-actions' }, mark,
+      el('button', { type: 'button', class: 'btn', onclick: openProgress }, 'Progress')),
+    warning, dialog);
+  let current;
+
+  function counts(region) {
+    const items = itemsIn(ds, region);
+    const n = items.filter(item => known.has(item.id)).length;
+    return { all: items.length, unknown: items.length - n, known: n };
+  }
+
+  function openProgress() {
+    put(table,
+      el('thead', {}, el('tr', {}, [ds.regionLabel, 'Unknown', 'Known'].map(label => el('th', { scope: 'col' }, label)))),
+      el('tbody', {}, regionOptions(ds).map(([region, label]) => {
+        const { unknown, known } = counts(region);
+        return el('tr', { class: region === state.region ? 'current' : '' },
+          el('th', { scope: 'row' }, label), el('td', {}, unknown), el('td', {}, known));
+      })));
+    resetButton.disabled = !known.size;
+    dialog.showModal();
+  }
+
+  function reset() {
+    const scope = ds.item === 'country' ? 'all countries' : 'all US states';
+    if (!confirm(`Clear known marks for ${scope} across every region?`)) return;
+    known.clear();
+    progress.save();
+    dialog.close();
+    build();
+  }
+
+  function update(item) {
+    current = item;
+    const active = !!item && known.has(item.id);
+    mark.disabled = !item;
+    mark.textContent = active ? '✓ Known · Undo' : 'Mark known';
+    mark.title = active ? 'Mark unknown' : 'Mark known';
+    mark.setAttribute('aria-pressed', active);
+    const tally = counts(state.region);
+    for (const key of Object.keys(totals)) totals[key].textContent = tally[key];
+    const changed = state.deck.length !== tally[progress.filter];
+    const action = state.order === 'az' ? 'Restart' : 'Reshuffle';
+    nav.hint.textContent = changed ? `${action} to update deck` : '';
+    warning.hidden = progress.saved;
+  }
+
+  function toggle() {
+    if (!current) return;
+    if (!known.delete(current.id)) known.add(current.id);
+    progress.save();
+    // Leave the current round intact so an accidental mark is easy to undo.
+    update(current);
+  }
+
+  function items() {
+    const region = itemsIn(ds, state.region);
+    if (progress.filter === 'all') return region;
+    return region.filter(item => known.has(item.id) === (progress.filter === 'known'));
+  }
+
+  function emptyMessage() {
+    return progress.filter === 'known' ? 'No known cards here yet. Choose All to start.'
+      : 'You know every card here. Choose All to review.';
+  }
+
+  return { filters, controls, dialog, items, update, toggle, emptyMessage };
 }
 
 /* --------------------------------------------------------------- flashcards */
 
 function cardsView(ds, root) {
   const s = { region: 'all', front: 'name', order: 'shuffled', deck: [], i: 0, flipped: false };
+  const restart = el('button', { class: 'btn', type: 'button', onclick: build });
 
   const front = el('div', { class: 'face front' });
   const back = el('div', { class: 'face back' });
   const card = el('button', { class: 'card', type: 'button', 'aria-label': 'Flip card', onclick: flip },
     el('div', { class: 'card-inner' }, front, back));
   const nav = navigation(go, el('button', { class: 'btn primary', type: 'button', onclick: flip }, 'Flip'));
+  const study = studyTools(ds, s, build, nav);
   const auto = el('input', { type: 'checkbox', onchange: schedule });
   const delay = el('input', { type: 'number', min: 1, max: 60, value: 3, required: true,
     inputmode: 'numeric', 'aria-label': 'Seconds before advancing', 'aria-describedby': 'delay-help', oninput: schedule });
@@ -329,7 +451,7 @@ function cardsView(ds, root) {
   function schedule() {
     clearTimeout(timer);
     help.hidden = delay.validity.valid;
-    if (auto.checked && delay.validity.valid && s.flipped && s.i < s.deck.length - 1) {
+    if (!study.dialog.open && auto.checked && delay.validity.valid && s.flipped && s.i < s.deck.length - 1) {
       timer = setTimeout(() => go(1), delay.valueAsNumber * 1000);
     }
   }
@@ -341,9 +463,12 @@ function cardsView(ds, root) {
   }
   auto.addEventListener('change', saveSettings);
   delay.addEventListener('change', saveSettings);
+  study.dialog.addEventListener('close', schedule);
 
   function build() {
-    const items = itemsIn(ds, s.region);
+    const items = study.items();
+    restart.textContent = s.order === 'shuffled' ? 'Reshuffle' : 'Restart';
+    restart.disabled = !items.length;
     const ordered = s.order === 'shuffled' ? shuffle(items) : items.slice().sort((a, b) => a.name.localeCompare(b.name));
     s.deck = ordered.map(item => ({
       item,
@@ -374,20 +499,30 @@ function cardsView(ds, root) {
     clearTimeout(timer);
     card.classList.add('no-anim');
     card.classList.remove('flipped');
-    const { item, face } = s.deck[s.i];
-    fill(front, item, face === 'name');
-    fill(back, item, face !== 'name');
+    const entry = s.deck[s.i];
+    card.disabled = !entry;
+    card.setAttribute('aria-label', entry ? 'Flip card' : study.emptyMessage());
+    if (entry) {
+      fill(front, entry.item, entry.face === 'name');
+      fill(back, entry.item, entry.face !== 'name');
+    } else {
+      put(front, el('div', { class: 'sub' }, study.emptyMessage()));
+      put(back);
+    }
+    study.update(entry?.item);
     void card.offsetWidth;
     card.classList.remove('no-anim');
     nav.update(s.i, s.deck.length);
   }
 
   function flip() {
+    if (!s.deck.length) return;
     s.flipped = !s.flipped;
     card.classList.toggle('flipped', s.flipped);
     schedule();
   }
   function go(d) {
+    if (study.dialog.open) return;
     const n = s.i + d;
     if (n < 0 || n >= s.deck.length) return;
     s.i = n; show();
@@ -399,19 +534,21 @@ function cardsView(ds, root) {
       choice('Show first', [['name', ds.Item], ['capital', 'Capital'], ['random', 'Random']], s.front, v => { s.front = v; build(); }),
       choice('Order', [['shuffled', 'Shuffle'], ['az', 'A–Z']], s.order, v => { s.order = v; build(); }),
     ),
-    card,
+    study.filters, card,
     nav.node,
+    study.controls,
     el('div', { class: 'settings' },
       el('label', { class: 'check' }, auto, 'Auto-advance'),
       el('label', { class: 'seconds' }, delay, 'sec'),
-      el('button', { class: 'btn', type: 'button', onclick: build }, 'Restart'),
+      restart,
     ),
     help,
-    el('div', { class: 'keys' }, el('kbd', {}, '←'), ' ', el('kbd', {}, '→'), ' move  ·  ', el('kbd', {}, 'Space'), ' flip'),
+    el('div', { class: 'keys' }, el('kbd', {}, '←'), ' ', el('kbd', {}, '→'), ' move  ·  ', el('kbd', {}, 'Space'), ' flip  ·  ', el('kbd', {}, 'K'), ' mark known'),
   ));
   build();
 
   return { ArrowLeft: () => go(-1), ArrowRight: () => go(1), ' ': flip, ArrowUp: flip, ArrowDown: flip,
+    k: study.toggle, r: build,
     dispose: () => clearTimeout(timer) };
 }
 
@@ -420,11 +557,14 @@ function cardsView(ds, root) {
 function quizView(ds, root) {
   const s = { region: 'all', show: 'country', deck: [], i: 0, revealed: false };
   const { wrap, map } = mapWrap(ds);
+  const refocus = el('button', { class: 'btn', type: 'button', onclick: () => map.focus(s.deck[s.i]) }, 'Re-centre');
+  const reshuffle = el('button', { class: 'btn', type: 'button', onclick: build }, 'Reshuffle');
 
   const prompt = el('div', { class: 'prompt' });
   const answer = el('div', { class: 'answer' });
   const revealBtn = el('button', { class: 'btn primary', type: 'button', onclick: toggle });
   const nav = navigation(go, revealBtn);
+  const study = studyTools(ds, s, build, nav);
 
   const PROMPTS = {
     country: `Which ${ds.item} is highlighted, and what is its capital?`,
@@ -433,7 +573,7 @@ function quizView(ds, root) {
   };
 
   function build() {
-    s.deck = shuffle(itemsIn(ds, s.region));
+    s.deck = shuffle(study.items());
     s.i = 0;
     show(true);
   }
@@ -441,11 +581,22 @@ function quizView(ds, root) {
   function show(move) {
     const item = s.deck[s.i];
     if (move) s.revealed = false;
+    nav.update(s.i, s.deck.length);
+    study.update(item);
+    refocus.disabled = reshuffle.disabled = !item;
+    revealBtn.textContent = s.revealed ? 'Hide' : 'Reveal';
+    if (!item) {
+      map.highlight(null);
+      map.pin(null);
+      map.reset();
+      prompt.textContent = study.emptyMessage();
+      put(answer);
+      return;
+    }
     map.highlight(s.revealed || s.show !== 'capital' ? item.id : null);
     map.pin(s.revealed || s.show !== 'country' ? item : null, s.revealed ? item.capital : null);
     if (move) map.focus(item);
 
-    nav.update(s.i, s.deck.length);
     prompt.textContent = PROMPTS[s.show];
     if (s.revealed) {
       put(answer,
@@ -456,10 +607,13 @@ function quizView(ds, root) {
       put(answer, el('div', { class: 'placeholder' },
         tiny ? 'Look for the highlighted ring.' : 'Say it out loud, then reveal.'));
     }
-    revealBtn.textContent = s.revealed ? 'Hide' : 'Reveal';
   }
 
-  function toggle() { s.revealed = !s.revealed; show(false); }
+  function toggle() {
+    if (!s.deck.length) return;
+    s.revealed = !s.revealed;
+    show(false);
+  }
   function go(d) {
     const n = s.i + d;
     if (n < 0 || n >= s.deck.length) return;
@@ -473,20 +627,20 @@ function quizView(ds, root) {
         [['country', ds.Item], ['capital', 'Capital'], ['both', 'Both']],
         s.show, v => { s.show = v; show(false); }),
     ),
+    study.filters,
     el('div', { class: 'maplayout' },
       wrap,
       el('aside', { class: 'panel quiz' },
-        nav.node, prompt, answer,
-        el('div', { class: 'row' },
-          el('button', { class: 'btn', type: 'button', onclick: () => map.focus(s.deck[s.i]) }, 'Re-centre'),
-          el('button', { class: 'btn', type: 'button', onclick: build }, 'Reshuffle')),
-        el('div', { class: 'keys' }, el('kbd', {}, '←'), ' ', el('kbd', {}, '→'), ' move  ·  ', el('kbd', {}, 'Space'), ' reveal'),
+        nav.node, study.controls, prompt, answer,
+        el('div', { class: 'row' }, refocus, reshuffle),
+        el('div', { class: 'keys' }, el('kbd', {}, '←'), ' ', el('kbd', {}, '→'), ' move  ·  ', el('kbd', {}, 'Space'), ' reveal  ·  ', el('kbd', {}, 'K'), ' mark known'),
       ),
     ),
   );
   build();
 
-  return { ArrowLeft: () => go(-1), ArrowRight: () => go(1), ' ': toggle, dispose: () => map.dispose() };
+  return { ArrowLeft: () => go(-1), ArrowRight: () => go(1), ' ': toggle,
+    k: study.toggle, r: build, dispose: () => map.dispose() };
 }
 
 /* ------------------------------------------------------------------ explore */
@@ -614,7 +768,7 @@ document.getElementById('mode').append(
   seg('Study mode', [['cards', 'Flash cards'], ['quiz', 'Map quiz'], ['explore', 'Explore map']], app.mode, v => { app.mode = v; mount(); }));
 
 document.addEventListener('keydown', e => {
-  if (e.metaKey || e.ctrlKey || e.altKey || e.target.matches?.('input, select')) return;
+  if (e.metaKey || e.ctrlKey || e.altKey || e.target.matches?.('input, select') || document.querySelector('dialog[open]')) return;
   const fn = app.keys[e.key];
   if (!fn) return;
   e.preventDefault();          // also stops Space from re-clicking a focused button
